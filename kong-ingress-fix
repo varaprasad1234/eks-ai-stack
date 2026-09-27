@@ -1,0 +1,315 @@
+Yes. The good news is your Kubernetes/Kong application was mostly working. The problem was mainly the DNS ownership/design, plus an ALB health-check configuration issue.
+
+Your intended architecture is:
+
+Browser
+   │
+   ▼
+Route 53
+   │
+   ▼
+AWS ALB
+   │
+   ▼
+Kong
+   │
+   ▼
+enterprise-ai-agents Service
+   │
+   ▼
+ONE Pod
+ ┌───────────────┐
+ │ Agent1 :8000  │
+ │ Agent2 :8001  │
+ │ Agent3 :8002  │
+ │ Agent4 :8004  │
+ └───────────────┘
+1. The biggest problem: DNS
+
+Your hostname was:
+
+app.932431569521.realhandsonlabs.net
+
+But Route 53 was pointing it to:
+
+172.20.152.208
+
+That is the Kong Kubernetes Service ClusterIP.
+
+A browser outside the cluster cannot reach that private ClusterIP.
+
+It should point to the ALB:
+
+k8s-sharedalb-30f8f4d40e-659511948.us-east-1.elb.amazonaws.com
+
+After fixing ExternalDNS, your DNS now returns:
+
+34.199.12.2
+98.83.90.228
+52.0.155.165
+
+Those are ALB addresses. ✅
+
+2. Why did ExternalDNS create the wrong DNS record?
+
+This was the important part of your previous configuration:
+
+--source=ingress
+--source=service
+--policy=sync
+--registry=txt
+--txt-owner-id=kong-platform
+
+The problem was:
+
+ExternalDNS
+   │
+   ├── demo/httpbin
+   ├── enterprise-ai/enterprise-ai-agents
+   └── kong/kong-proxy
+
+All three Ingresses used the same hostname:
+
+app.932431569521.realhandsonlabs.net
+
+But their status was different:
+
+demo/httpbin
+    → 172.20.152.208
+
+enterprise-ai/enterprise-ai-agents
+    → 172.20.152.208
+
+kong/kong-proxy
+    → ALB hostname
+
+So ExternalDNS had conflicting sources for the same DNS name.
+
+That is why you saw this TXT record:
+
+external-dns/resource=ingress/demo/httpbin
+
+and later:
+
+external-dns/resource=ingress/enterprise-ai/enterprise-ai-agents
+
+ExternalDNS was essentially saying:
+
+"I own this DNS record based on this Ingress."
+
+And it kept putting the Kong ClusterIP into Route 53.
+
+3. What was wrong in the Ingress design?
+
+You had:
+
+Kong application Ingress
+spec:
+  ingressClassName: kong
+  rules:
+  - host: app.932431569521.realhandsonlabs.net
+
+That's fine for Kong routing.
+
+But you also had:
+
+external-dns.alpha.kubernetes.io/hostname: app.932431569521.realhandsonlabs.net
+
+on the ALB Ingress, while ExternalDNS was also looking at all other Ingresses.
+
+The better design is:
+
+ALB Ingress
+Host: app.932431569521.realhandsonlabs.net
+        ↓
+ALB
+        ↓
+Kong Service
+
+This should be the DNS owner.
+
+Kong Ingresses
+
+They should only define:
+
+/agent1
+/agent2
+/agent3
+/agent4
+
+They should not independently publish DNS.
+
+4. What we changed
+
+We removed the ExternalDNS hostname annotation from:
+
+demo/httpbin
+
+and:
+
+enterprise-ai/enterprise-ai-agents
+
+So only:
+
+kong/kong-proxy
+
+has:
+
+external-dns.alpha.kubernetes.io/hostname: app.932431569521.realhandsonlabs.net
+
+Then we changed ExternalDNS from:
+
+--source=ingress
+
+to effectively processing only explicitly annotated resources by adding:
+
+--annotation-filter=external-dns.alpha.kubernetes.io/hostname
+
+That was the key fix.
+
+Now ExternalDNS only considers Ingresses that explicitly have the hostname annotation.
+
+5. There was a second problem: ALB health check
+
+Initially ALB was checking:
+
+Kong :8000
+/
+
+Kong proxy port 8000 responds to / with:
+
+404
+
+So ALB said:
+
+Target.ResponseCodeMismatch
+Health checks failed with codes: [404]
+
+The Kong status endpoint is actually:
+
+8100/status
+
+and it returns:
+
+HTTP 200
+
+So we changed the ALB health check to:
+
+alb.ingress.kubernetes.io/healthcheck-port: "8100"
+alb.ingress.kubernetes.io/healthcheck-path: /status
+
+After that:
+
+TargetHealth:
+    State: healthy
+
+✅ This part is now fixed.
+
+6. What was NOT broken
+
+This is important.
+
+Your Kong routing itself was working.
+
+We tested:
+
+Kong
+  ↓
+/agent3
+  ↓
+Service port 8002
+  ↓
+Agent 3
+
+and received the Agent 3 HTML response.
+
+So the backend architecture was working.
+
+The problem was that the browser couldn't get there because:
+
+Browser
+   ↓
+Route 53
+   ↓
+172.20.152.208   ❌
+
+instead of:
+
+Browser
+   ↓
+Route 53
+   ↓
+ALB                  ✅
+   ↓
+Kong
+   ↓
+Agent 3
+7. What you should fix in your Terraform/code
+A. Keep this on the ALB Ingress
+external-dns.alpha.kubernetes.io/hostname: app.932431569521.realhandsonlabs.net
+B. Do NOT put ExternalDNS hostname annotations on the Kong application Ingresses
+
+Your Kong Ingresses should look conceptually like:
+
+metadata:
+  annotations:
+    konghq.com/strip-path: "true"
+
+spec:
+  ingressClassName: kong
+
+No ExternalDNS hostname annotation.
+
+C. Keep the ALB health check
+alb.ingress.kubernetes.io/healthcheck-path: /status
+alb.ingress.kubernetes.io/healthcheck-port: "8100"
+D. Keep ExternalDNS restricted
+
+Your ExternalDNS arguments should include:
+
+--source=ingress
+--source=service
+--annotation-filter=external-dns.alpha.kubernetes.io/hostname
+
+However, I would also review whether you actually need:
+
+--source=service
+
+For this architecture, if ExternalDNS only needs to manage the ALB hostname, you can simplify it to Ingress only:
+
+--source=ingress
+
+That reduces the possibility of Services becoming DNS sources accidentally.
+
+Final state you want
+                    Route 53
+                       │
+                       │ app.example.com
+                       ▼
+              ┌─────────────────┐
+              │   AWS ALB       │
+              │ internet-facing │
+              └────────┬────────┘
+                       │
+                       ▼
+                Kong Service
+                  :80/443
+                       │
+                       ▼
+              Kong Proxy :8000
+                       │
+          ┌────────────┼────────────┐
+          ▼            ▼            ▼
+       /agent1      /agent2      /agent3
+          │            │            │
+          └────────────┼────────────┘
+                       ▼
+                 Agent Pod
+          ┌──────────────────────┐
+          │ Agent1 :8000         │
+          │ Agent2 :8001         │
+          │ Agent3 :8002         │
+          │ Agent4 :8004         │
+          └──────────────────────┘
+
+So I would classify the original issue as primarily a DNS/ExternalDNS design/configuration issue, not a Kong routing failure. The ALB health check was a separate configuration issue that we also fixed.
